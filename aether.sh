@@ -12,6 +12,7 @@
 #  Optional overrides:
 #    AETHER_IFACE=wlan1 bash ./aether.sh
 #    AETHER_HOST=127.0.0.1 AETHER_PORT=1421 bash ./aether.sh
+#    AETHER_REG_DOMAIN=US AETHER_TXPOWER=auto bash ./aether.sh
 #    AETHER_REBUILD=1 bash ./aether.sh
 #    AETHER_RESTORE_MANAGED=0 bash ./aether.sh
 #    AETHER_GLOBAL_NETWORK_KILL=1 bash ./aether.sh
@@ -36,6 +37,8 @@ Environment variables:
   AETHER_IFACE                 Wireless interface to use (default: wlan0)
   AETHER_HOST                  Bind address for Web Mode (default: 127.0.0.1)
   AETHER_PORT                  Port for Web Mode (default: 1421)
+  AETHER_REG_DOMAIN            2-letter regulatory domain (default: US; 'none' to skip)
+  AETHER_TXPOWER               Radio TX power: 'auto', integer dBm (e.g. 25, 30), or 'none' (default: auto)
   AETHER_REBUILD               Set to 1 to force rebuilding frontend dist/ in Web Mode
   AETHER_RESTORE_MANAGED       Restore interface to managed mode on exit (default: 1)
   AETHER_GLOBAL_NETWORK_KILL   Allow global network-manager kill operations (default: unset)
@@ -68,6 +71,8 @@ done
 IFACE="${AETHER_IFACE:-wlan0}"
 HOST="${AETHER_HOST:-127.0.0.1}"
 PORT="${AETHER_PORT:-1421}"
+REG_DOMAIN="${AETHER_REG_DOMAIN:-US}"
+TXPOWER="${AETHER_TXPOWER:-auto}"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="${AETHER_PROJECT_DIR:-$SCRIPT_DIR}"
 RESTORE_MANAGED="${AETHER_RESTORE_MANAGED:-1}"
@@ -205,6 +210,47 @@ fi
 # Preserve the existing radio channel selection.
 echo "Keeping current channel selection"
 
+# ── 3b. Configure regulatory domain & radio TX power ──
+if [ -n "$REG_DOMAIN" ] && [ "${REG_DOMAIN,,}" != "none" ]; then
+    REG_UPPER="${REG_DOMAIN^^}"
+    if [[ "$REG_UPPER" =~ ^[A-Z]{2}$ ]]; then
+        if sudo iw reg set "$REG_UPPER" 2>/dev/null; then
+            echo -e "  ${GREEN}✓${NC} Regulatory domain set to ${REG_UPPER}"
+        else
+            echo -e "  ${YELLOW}!${NC} Could not set regulatory domain to ${REG_UPPER} (continuing)"
+        fi
+    else
+        echo -e "${RED}[ERROR] Invalid AETHER_REG_DOMAIN '${REG_DOMAIN}'. Use a 2-letter code (e.g. US) or 'none'.${NC}" >&2
+        exit 2
+    fi
+fi
+
+if [ -n "$TXPOWER" ] && [ "${TXPOWER,,}" != "none" ]; then
+    TX_LOWER="${TXPOWER,,}"
+    if [ "$TX_LOWER" = "auto" ]; then
+        if sudo iw dev "$IFACE" set txpower auto 2>/dev/null; then
+            echo -e "  ${GREEN}✓${NC} TX power mode set to auto"
+        else
+            echo -e "  ${YELLOW}!${NC} Driver ignored 'set txpower auto' (continuing)"
+        fi
+    elif [[ "$TXPOWER" =~ ^[0-9]+$ ]] && [ "$TXPOWER" -ge 1 ] && [ "$TXPOWER" -le 30 ]; then
+        TX_MBM=$((TXPOWER * 100))
+        if sudo iw dev "$IFACE" set txpower fixed "$TX_MBM" 2>/dev/null; then
+            echo -e "  ${GREEN}✓${NC} TX power set to ${TXPOWER} dBm (${TX_MBM} mBm)"
+        else
+            echo -e "  ${YELLOW}!${NC} Driver rejected fixed TX power ${TXPOWER} dBm (falling back to driver default)"
+        fi
+    else
+        echo -e "${RED}[ERROR] Invalid AETHER_TXPOWER '${TXPOWER}'. Use 'auto', integer dBm 1-30 (e.g. 25, 30), or 'none'.${NC}" >&2
+        exit 2
+    fi
+fi
+
+LIVE_TXPOWER="$(iw dev "$IFACE" info 2>/dev/null | awk '/txpower/ {print $2 " " $3; exit}')"
+LIVE_REG="$(iw reg get 2>/dev/null | awk '/^country / {sub(/:$/, "", $2); print $2; exit}')"
+RADIO_SUMMARY="${LIVE_TXPOWER:-unknown} (reg: ${LIVE_REG:-unknown})"
+echo -e "  ${GREEN}✓${NC} Live radio TX power: ${RADIO_SUMMARY}"
+
 cd "$PROJECT_DIR"
 
 if [ "$MODE" = "web" ]; then
@@ -245,6 +291,7 @@ if [ "$MODE" = "web" ]; then
     echo -e "  ${GREEN}  Aether Web UI: http://localhost:${PORT}${NC}"
     echo -e "  ${GREEN}  Bind address:  http://${HOST}:${PORT}${NC}"
     echo -e "  ${GREEN}  Interface:     ${IFACE} (Monitor Mode)${NC}"
+    echo -e "  ${GREEN}  Radio TX:      ${RADIO_SUMMARY}${NC}"
     echo -e "  ${GREEN}  WSL2 tip:      Windows users can open the URL above${NC}"
     echo -e "  ${GREEN}                 straight in their Windows browser.${NC}"
     echo -e "  ${GREEN}  Press Ctrl+C to stop and restore ${IFACE}.${NC}"
