@@ -4,17 +4,70 @@
 # ═══════════════════════════════════════════════════════
 #
 #  Usage:
-#    bash ./aether.sh
+#    bash ./aether.sh            # Web Mode (default)
+#    bash ./aether.sh --web      # Web Mode (explicit)
+#    bash ./aether.sh --tauri    # Legacy Tauri desktop dev launcher
+#    bash ./aether.sh --help     # Show usage and environment variables
 #
 #  Optional overrides:
 #    AETHER_IFACE=wlan1 bash ./aether.sh
+#    AETHER_HOST=127.0.0.1 AETHER_PORT=1421 bash ./aether.sh
+#    AETHER_REBUILD=1 bash ./aether.sh
 #    AETHER_RESTORE_MANAGED=0 bash ./aether.sh
+#    AETHER_GLOBAL_NETWORK_KILL=1 bash ./aether.sh
 #
 # ═══════════════════════════════════════════════════════
 
 set -euo pipefail
 
+MODE="web"
+
+print_usage() {
+    cat <<'EOF'
+AETHER WiFi Auditor — One-Command Launcher
+
+Usage:
+  bash ./aether.sh            Launch Aether in Web Mode (default)
+  bash ./aether.sh --web      Launch Aether in Web Mode (standalone Axum server)
+  bash ./aether.sh --tauri    Launch legacy Tauri desktop app (dev mode)
+  bash ./aether.sh -h|--help  Show this help message
+
+Environment variables:
+  AETHER_IFACE                 Wireless interface to use (default: wlan0)
+  AETHER_HOST                  Bind address for Web Mode (default: 127.0.0.1)
+  AETHER_PORT                  Port for Web Mode (default: 1421)
+  AETHER_REBUILD               Set to 1 to force rebuilding frontend dist/ in Web Mode
+  AETHER_RESTORE_MANAGED       Restore interface to managed mode on exit (default: 1)
+  AETHER_GLOBAL_NETWORK_KILL   Allow global network-manager kill operations (default: unset)
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --web)
+            MODE="web"
+            shift
+            ;;
+        --tauri)
+            MODE="tauri"
+            shift
+            ;;
+        -h|--help)
+            print_usage
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $1" >&2
+            echo "" >&2
+            print_usage >&2
+            exit 2
+            ;;
+    esac
+done
+
 IFACE="${AETHER_IFACE:-wlan0}"
+HOST="${AETHER_HOST:-127.0.0.1}"
+PORT="${AETHER_PORT:-1421}"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="${AETHER_PROJECT_DIR:-$SCRIPT_DIR}"
 RESTORE_MANAGED="${AETHER_RESTORE_MANAGED:-1}"
@@ -37,6 +90,7 @@ restore_interface_state() {
     if [ "$RESTORE_MANAGED" != "1" ] || [ "$NEEDS_CLEANUP" -ne 1 ]; then
         return
     fi
+    NEEDS_CLEANUP=0
 
     echo -e ""
     echo -e "${YELLOW}[cleanup]${NC} Restoring ${IFACE} to managed mode..."
@@ -64,15 +118,26 @@ restore_interface_state() {
 
 trap restore_interface_state EXIT INT TERM
 
+if [ "$MODE" = "web" ] && [ "$(id -u)" -eq 0 ]; then
+    echo -e "${RED}[ERROR] Do not run aether.sh as root in Web Mode.${NC}"
+    echo "  Run as your normal unprivileged user: bash ./aether.sh"
+    echo "  The launcher builds frontend/Rust as your user and uses sudo -E only for aether-web."
+    exit 1
+fi
+
 echo -e "${CYAN}"
 echo "  ╔══════════════════════════════════════╗"
 echo "  ║        ◈ AETHER WiFi Auditor ◈       ║"
-echo "  ║          Launching System...          ║"
+if [ "$MODE" = "web" ]; then
+    echo "  ║       Launching Web Mode...          ║"
+else
+    echo "  ║     Launching Legacy Tauri Mode...   ║"
+fi
 echo "  ╚══════════════════════════════════════╝"
 echo -e "${NC}"
 
 # ── 1. Source Rust toolchain ──
-# When invoked via sudo, $HOME is root's home; fall back to the invoking user's.
+# When invoked via sudo (legacy mode), $HOME is root's home; fall back to the invoking user's.
 TOOLCHAIN_HOME="$HOME"
 if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ]; then
     TOOLCHAIN_HOME="$(getent passwd "$SUDO_USER" | cut -d: -f6)"
@@ -99,8 +164,13 @@ if service_is_active wpa_supplicant; then
     WPASUPPLICANT_WAS_ACTIVE=1
 fi
 
+TOTAL_STEPS=5
+if [ "$MODE" = "tauri" ]; then
+    TOTAL_STEPS=3
+fi
+
 # ── 2. Check WiFi adapter ──
-echo -e "${YELLOW}[1/4]${NC} Checking WiFi adapter (${IFACE})..."
+echo -e "${YELLOW}[1/${TOTAL_STEPS}]${NC} Checking WiFi adapter (${IFACE})..."
 if ! ip link show "$IFACE" &>/dev/null; then
     if command -v airmon-ng &>/dev/null && ip link show "${IFACE}mon" &>/dev/null; then
         echo -e "  Found leftover monitor interface ${IFACE}mon, attempting recovery..."
@@ -120,7 +190,7 @@ echo -e "  ${GREEN}✓${NC} Found $IFACE"
 NEEDS_CLEANUP=1
 
 # ── 3. Set monitor mode if needed ──
-echo -e "${YELLOW}[2/4]${NC} Ensuring monitor mode..."
+echo -e "${YELLOW}[2/${TOTAL_STEPS}]${NC} Ensuring monitor mode..."
 CURRENT_MODE=$(iw dev "$IFACE" info 2>/dev/null | grep type | awk '{print $2}')
 if [ "$CURRENT_MODE" = "monitor" ]; then
     echo -e "  ${GREEN}✓${NC} Already in monitor mode"
@@ -135,32 +205,82 @@ fi
 # Preserve the existing radio channel selection.
 echo "Keeping current channel selection"
 
-# ── 5. Allow X11 access for root & launch ──
-echo -e "${YELLOW}[4/4]${NC} Launching Aether..."
-if command -v xhost &>/dev/null && [ -n "${DISPLAY:-}" ]; then
-    xhost +local:root &>/dev/null 2>&1 || true
-fi
-
 cd "$PROJECT_DIR"
 
-echo -e ""
-echo -e "  ${GREEN}══════════════════════════════════════${NC}"
-echo -e "  ${GREEN}  Aether is starting...               ${NC}"
-echo -e "  ${GREEN}  Interface: $IFACE (Monitor Mode)     ${NC}"
-echo -e "  ${GREEN}  Close the window to stop.            ${NC}"
-echo -e "  ${GREEN}══════════════════════════════════════${NC}"
-echo ""
+if [ "$MODE" = "web" ]; then
+    # ── 4. Build frontend if missing, forced, or stale (as normal unprivileged user) ──
+    echo -e "${YELLOW}[3/${TOTAL_STEPS}]${NC} Checking frontend bundle (dist/)..."
+    NEEDS_FRONTEND_BUILD=0
+    if [ "${AETHER_REBUILD:-0}" = "1" ]; then
+        echo -e "  AETHER_REBUILD=1 set; rebuilding frontend..."
+        NEEDS_FRONTEND_BUILD=1
+    elif [ ! -f "$PROJECT_DIR/dist/index.html" ]; then
+        echo -e "  dist/index.html missing; building frontend..."
+        NEEDS_FRONTEND_BUILD=1
+    elif [ -d "$PROJECT_DIR/src" ] && [ -n "$(find "$PROJECT_DIR/src" -type f -newer "$PROJECT_DIR/dist/index.html" -print -quit)" ]; then
+        echo -e "  Source files in src/ changed since last build; rebuilding frontend..."
+        NEEDS_FRONTEND_BUILD=1
+    fi
 
-# Launch Tauri dev (with sudo for pcap access)
-# When the GTK app runs as root, its glycin SVG loader sandbox (bwrap) runs
-# with only uid 0 mapped, so it cannot traverse /home/<user> (mode 700) to
-# reach ~/.cache/glycin. Point its cache at a world-accessible directory.
-AETHER_CACHE_DIR="${AETHER_CACHE_DIR:-/tmp/aether-cache}"
-mkdir -p "$AETHER_CACHE_DIR"
-chmod 1777 "$AETHER_CACHE_DIR" 2>/dev/null || true
+    if [ "$NEEDS_FRONTEND_BUILD" -eq 1 ]; then
+        if ! command -v npm &>/dev/null; then
+            echo -e "${RED}[ERROR] npm not found. Install Node.js/npm to build the frontend.${NC}"
+            exit 1
+        fi
+        npm run build
+        echo -e "  ${GREEN}✓${NC} Frontend built"
+    else
+        echo -e "  ${GREEN}✓${NC} Frontend dist/ is up to date (set AETHER_REBUILD=1 to force)"
+    fi
 
-AETHER_IFACE="$IFACE" \
-    WEBKIT_DISABLE_DMABUF_RENDERER=1 \
-    WEBKIT_DISABLE_COMPOSITING_MODE=1 \
-    XDG_CACHE_HOME="$AETHER_CACHE_DIR" \
-    sudo -E "$(which cargo)" tauri dev 2>&1
+    # ── 5. Build aether-web binary as normal unprivileged user ──
+    echo -e "${YELLOW}[4/${TOTAL_STEPS}]${NC} Building aether-web binary (unprivileged)..."
+    cargo build --manifest-path src-tauri/Cargo.toml --bin aether-web
+    echo -e "  ${GREEN}✓${NC} Built ./src-tauri/target/debug/aether-web"
+
+    # ── 6. Launch ONLY the compiled aether-web binary with sudo -E ──
+    echo -e "${YELLOW}[5/${TOTAL_STEPS}]${NC} Launching Aether Web Server..."
+    echo -e ""
+    echo -e "  ${GREEN}══════════════════════════════════════════════════════════${NC}"
+    echo -e "  ${GREEN}  Aether Web UI: http://localhost:${PORT}${NC}"
+    echo -e "  ${GREEN}  Bind address:  http://${HOST}:${PORT}${NC}"
+    echo -e "  ${GREEN}  Interface:     ${IFACE} (Monitor Mode)${NC}"
+    echo -e "  ${GREEN}  WSL2 tip:      Windows users can open the URL above${NC}"
+    echo -e "  ${GREEN}                 straight in their Windows browser.${NC}"
+    echo -e "  ${GREEN}  Press Ctrl+C to stop and restore ${IFACE}.${NC}"
+    echo -e "  ${GREEN}══════════════════════════════════════════════════════════${NC}"
+    echo ""
+
+    AETHER_IFACE="$IFACE" \
+        AETHER_HOST="$HOST" \
+        AETHER_PORT="$PORT" \
+        sudo -E ./src-tauri/target/debug/aether-web
+else
+    # ── Legacy Tauri Mode: Allow X11 access for root & launch ──
+    echo -e "${YELLOW}[3/${TOTAL_STEPS}]${NC} Launching Aether (Legacy Tauri Mode)..."
+    if command -v xhost &>/dev/null && [ -n "${DISPLAY:-}" ]; then
+        xhost +local:root &>/dev/null 2>&1 || true
+    fi
+
+    echo -e ""
+    echo -e "  ${GREEN}══════════════════════════════════════${NC}"
+    echo -e "  ${GREEN}  Aether is starting...               ${NC}"
+    echo -e "  ${GREEN}  Interface: $IFACE (Monitor Mode)     ${NC}"
+    echo -e "  ${GREEN}  Close the window to stop.            ${NC}"
+    echo -e "  ${GREEN}══════════════════════════════════════${NC}"
+    echo ""
+
+    # Launch Tauri dev (with sudo for pcap access)
+    # When the GTK app runs as root, its glycin SVG loader sandbox (bwrap) runs
+    # with only uid 0 mapped, so it cannot traverse /home/<user> (mode 700) to
+    # reach ~/.cache/glycin. Point its cache at a world-accessible directory.
+    AETHER_CACHE_DIR="${AETHER_CACHE_DIR:-/tmp/aether-cache}"
+    mkdir -p "$AETHER_CACHE_DIR"
+    chmod 1777 "$AETHER_CACHE_DIR" 2>/dev/null || true
+
+    AETHER_IFACE="$IFACE" \
+        WEBKIT_DISABLE_DMABUF_RENDERER=1 \
+        WEBKIT_DISABLE_COMPOSITING_MODE=1 \
+        XDG_CACHE_HOME="$AETHER_CACHE_DIR" \
+        sudo -E "$(command -v cargo)" tauri dev 2>&1
+fi

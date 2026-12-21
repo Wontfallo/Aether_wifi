@@ -12,11 +12,12 @@ use std::time::{Duration, Instant};
 
 use log::{info, warn};
 use serde::{Deserialize, Serialize};
-use tauri::{Emitter, Manager};
+use tauri::Manager;
 
 use crate::error::AetherError;
 use crate::network::crack::{self, CrackEnvironment, CrackedEntry};
 use crate::network::external_audit::{self, WpaHashLine};
+use crate::runtime::EventSink;
 
 // ─────────────────────────────────────────────────
 // Types
@@ -108,7 +109,7 @@ impl Drop for HashcatSessionGuard {
 // Helpers
 // ─────────────────────────────────────────────────
 
-fn emit_hashcat_status(app: &tauri::AppHandle, event: HashcatStatusEvent) {
+fn emit_hashcat_status(app: &EventSink, event: HashcatStatusEvent) {
     let _ = app.emit("hashcat-status", event);
 }
 
@@ -234,7 +235,7 @@ fn signal_process(pid: u32, signal: i32) {
 /// Probe hashcat availability/version, GPU/CPU devices and host wordlists.
 #[tauri::command]
 pub async fn get_crack_environment() -> Result<CrackEnvironment, AetherError> {
-    tauri::async_runtime::spawn_blocking(crack::detect_crack_environment)
+    tokio::task::spawn_blocking(crack::detect_crack_environment)
         .await
         .map_err(|e| AetherError::CaptureError(format!("Background task error: {}", e)))
 }
@@ -244,7 +245,7 @@ pub async fn get_crack_environment() -> Result<CrackEnvironment, AetherError> {
 /// with the same stem and a `.22000` extension.
 #[tauri::command]
 pub async fn extract_hash_file(pcap_path: String) -> Result<HashExtractionResult, AetherError> {
-    tauri::async_runtime::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let capture = PathBuf::from(pcap_path.trim());
         if !capture.is_file() {
             return Err(AetherError::CommandFailed {
@@ -280,16 +281,15 @@ pub async fn read_cracked_result(hash_file: String) -> Result<Vec<CrackedEntry>,
     Ok(crack::read_cracked_file(Path::new(&cracked_path)))
 }
 
-/// Launch a hashcat mode-22000 attack against an extracted hash file.
-#[tauri::command]
-pub async fn start_hashcat_crack(
+/// Core hashcat launcher callable from both Tauri commands and the web server.
+pub async fn start_hashcat_crack_impl(
     hash_file: String,
     wordlist: String,
     optimized_kernel: Option<bool>,
     workload_profile: Option<u8>,
     options: Option<crack::HashcatCrackOptions>,
-    state: tauri::State<'_, HashcatState>,
-    app_handle: tauri::AppHandle,
+    state: &HashcatState,
+    app_handle: EventSink,
 ) -> Result<HashcatResult, AetherError> {
     let opts = options.unwrap_or_default();
     let mode =
@@ -667,11 +667,31 @@ pub async fn start_hashcat_crack(
     })
 }
 
-/// Stop the active hashcat session (sends SIGINT so hashcat can clean up).
+/// Launch a hashcat mode-22000 attack against an extracted hash file.
 #[tauri::command]
-pub async fn stop_hashcat_crack(
+pub async fn start_hashcat_crack(
+    hash_file: String,
+    wordlist: String,
+    optimized_kernel: Option<bool>,
+    workload_profile: Option<u8>,
+    options: Option<crack::HashcatCrackOptions>,
     state: tauri::State<'_, HashcatState>,
+    app_handle: tauri::AppHandle,
 ) -> Result<HashcatResult, AetherError> {
+    start_hashcat_crack_impl(
+        hash_file,
+        wordlist,
+        optimized_kernel,
+        workload_profile,
+        options,
+        state.inner(),
+        EventSink::from_tauri(app_handle),
+    )
+    .await
+}
+
+/// Core hashcat stop handler callable from both Tauri and the web server.
+pub async fn stop_hashcat_crack_impl(state: &HashcatState) -> Result<HashcatResult, AetherError> {
     info!("[cmd] stop_hashcat_crack");
     let guard = state
         .0
@@ -696,13 +716,26 @@ pub async fn stop_hashcat_crack(
     }
 }
 
+/// Stop the active hashcat session (sends SIGINT so hashcat can clean up).
+#[tauri::command]
+pub async fn stop_hashcat_crack(
+    state: tauri::State<'_, HashcatState>,
+) -> Result<HashcatResult, AetherError> {
+    stop_hashcat_crack_impl(state.inner()).await
+}
+
+/// Stop any active hashcat session held in `HashcatState`.
+pub fn cleanup_state(state: &HashcatState) {
+    if let Ok(guard) = state.0.lock() {
+        if let Some(active) = guard.as_ref() {
+            active.stop_flag.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
 /// Stop any active hashcat session on app shutdown.
 pub fn cleanup_on_exit(app_handle: &tauri::AppHandle) {
     if let Some(state) = app_handle.try_state::<HashcatState>() {
-        if let Ok(guard) = state.0.lock() {
-            if let Some(active) = guard.as_ref() {
-                active.stop_flag.store(true, Ordering::SeqCst);
-            }
-        }
+        cleanup_state(state.inner());
     }
 }

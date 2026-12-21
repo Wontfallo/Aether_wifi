@@ -15,10 +15,11 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use log::{info, warn};
 use serde::{Deserialize, Serialize};
-use tauri::{Emitter, Manager};
+use tauri::Manager;
 
 use crate::commands::capture_commands::{self, CaptureState, PausedCapture};
 use crate::error::AetherError;
+use crate::runtime::EventSink;
 use crate::network::audit::{
     self, CaptureProgress, DeauthInjector, HandshakeCaptureConfig, DEFAULT_DEAUTH_COUNT,
     DEFAULT_LISTEN_WINDOW_MS, DEFAULT_RETRY_DELAY_MS,
@@ -362,7 +363,7 @@ fn ensure_audit_slot_free(
     Ok(())
 }
 
-fn emit_audit_status(app: &tauri::AppHandle, status: AuditStatusEvent) {
+fn emit_audit_status(app: &EventSink, status: AuditStatusEvent) {
     let _ = app.emit("audit-status", status);
 }
 
@@ -397,7 +398,7 @@ fn execute_pmkid_attack(
     index: u32,
     total: u32,
     stop_flag: &Arc<AtomicBool>,
-    app_handle: &tauri::AppHandle,
+    app_handle: &EventSink,
 ) -> AttackOutcome {
     let attack_id = attack_suite::PMKID;
     if !external_audit::command_exists("hcxdumptool")
@@ -554,7 +555,7 @@ fn run_native_handshake_automation(
     total: u32,
     pcap_path: String,
     stop_flag: &Arc<AtomicBool>,
-    app_handle: &tauri::AppHandle,
+    app_handle: &EventSink,
     deauth_count: u32,
     listen_window_ms: u64,
     retry_ms: u64,
@@ -742,7 +743,7 @@ fn execute_handshake_attack(
     index: u32,
     total: u32,
     stop_flag: &Arc<AtomicBool>,
-    app_handle: &tauri::AppHandle,
+    app_handle: &EventSink,
 ) -> AttackOutcome {
     let attack_id = attack_suite::HANDSHAKE;
     let (requested_engine, resolved_engine) = match select_engine(req.engine.as_deref()) {
@@ -1088,7 +1089,7 @@ fn execute_wps_attack(
     index: u32,
     total: u32,
     stop_flag: &Arc<AtomicBool>,
-    app_handle: &tauri::AppHandle,
+    app_handle: &EventSink,
 ) -> AttackOutcome {
     let opts = req.wps.normalized();
     let ts = timestamp_secs();
@@ -1162,7 +1163,7 @@ fn execute_wep_attack(
     index: u32,
     total: u32,
     stop_flag: &Arc<AtomicBool>,
-    app_handle: &tauri::AppHandle,
+    app_handle: &EventSink,
 ) -> AttackOutcome {
     let opts = req.wep.normalized();
     let ts = timestamp_secs();
@@ -1248,7 +1249,7 @@ fn run_automation_worker(
     req: AuditAutomationRequest,
     plan: AttackPlan,
     stop_flag: Arc<AtomicBool>,
-    app_handle: tauri::AppHandle,
+    app_handle: EventSink,
     cap_state_arc: Arc<Mutex<Option<CaptureHandle>>>,
 ) {
     let iface = req.interface.trim().to_string();
@@ -1511,7 +1512,7 @@ fn run_automation_worker(
 fn run_pwnagotchi_worker(
     cfg: PwnagotchiConfig,
     stop_flag: Arc<AtomicBool>,
-    app_handle: tauri::AppHandle,
+    app_handle: EventSink,
     cap_state_arc: Arc<Mutex<Option<CaptureHandle>>>,
 ) {
     let paused = capture_commands::pause_capture_for_external(&cap_state_arc, &cfg.interface);
@@ -1659,18 +1660,15 @@ pub async fn plan_audit_attacks(
     ))
 }
 
-/// Start a wifite-style automated audit: runs the selected attacks in order
-/// (auto-selected by target protocol) until one succeeds, a timeout expires, or
-/// Stop is pressed. Emits `"audit-status"` events.
-#[tauri::command]
+/// Core automated audit launcher callable from both Tauri and web server.
 #[allow(clippy::too_many_arguments)]
-pub async fn start_audit_automation(
+pub async fn start_audit_automation_impl(
     request: AuditAutomationRequest,
-    state: tauri::State<'_, AuditAutomationState>,
-    eapol_state: tauri::State<'_, EapolCaptureState>,
-    pwnagotchi_state: tauri::State<'_, PwnagotchiState>,
-    capture_state: tauri::State<'_, CaptureState>,
-    app_handle: tauri::AppHandle,
+    state: &AuditAutomationState,
+    eapol_state: &EapolCaptureState,
+    pwnagotchi_state: &PwnagotchiState,
+    capture_state: &CaptureState,
+    app_handle: EventSink,
 ) -> Result<AuditRunResult, AetherError> {
     info!(
         "[cmd] start_audit_automation: iface={}, bssid={}, security={:?}, wps={}, engine={:?}",
@@ -1756,10 +1754,33 @@ pub async fn start_audit_automation(
     })
 }
 
-/// Stop the running automated audit (the current tool is terminated cleanly).
+/// Start a wifite-style automated audit: runs the selected attacks in order
+/// (auto-selected by target protocol) until one succeeds, a timeout expires, or
+/// Stop is pressed. Emits `"audit-status"` events.
 #[tauri::command]
-pub async fn stop_audit_automation(
+#[allow(clippy::too_many_arguments)]
+pub async fn start_audit_automation(
+    request: AuditAutomationRequest,
     state: tauri::State<'_, AuditAutomationState>,
+    eapol_state: tauri::State<'_, EapolCaptureState>,
+    pwnagotchi_state: tauri::State<'_, PwnagotchiState>,
+    capture_state: tauri::State<'_, CaptureState>,
+    app_handle: tauri::AppHandle,
+) -> Result<AuditRunResult, AetherError> {
+    start_audit_automation_impl(
+        request,
+        state.inner(),
+        eapol_state.inner(),
+        pwnagotchi_state.inner(),
+        capture_state.inner(),
+        EventSink::from_tauri(app_handle),
+    )
+    .await
+}
+
+/// Core stop handler for automated audit.
+pub async fn stop_audit_automation_impl(
+    state: &AuditAutomationState,
 ) -> Result<AuditControlResult, AetherError> {
     info!("[cmd] stop_audit_automation");
     let guard = state
@@ -1781,17 +1802,23 @@ pub async fn stop_audit_automation(
     }
 }
 
-/// Start Pwnagotchi mode: continuous passive/active collection of handshakes
-/// and PMKIDs while hopping channels (ported from jayofelony/pwnagotchi v2.9.2).
+/// Stop the running automated audit (the current tool is terminated cleanly).
 #[tauri::command]
+pub async fn stop_audit_automation(
+    state: tauri::State<'_, AuditAutomationState>,
+) -> Result<AuditControlResult, AetherError> {
+    stop_audit_automation_impl(state.inner()).await
+}
+
+/// Core Pwnagotchi launcher callable from both Tauri and web server.
 #[allow(clippy::too_many_arguments)]
-pub async fn start_pwnagotchi(
+pub async fn start_pwnagotchi_impl(
     request: PwnagotchiRequest,
-    state: tauri::State<'_, PwnagotchiState>,
-    eapol_state: tauri::State<'_, EapolCaptureState>,
-    automation_state: tauri::State<'_, AuditAutomationState>,
-    capture_state: tauri::State<'_, CaptureState>,
-    app_handle: tauri::AppHandle,
+    state: &PwnagotchiState,
+    eapol_state: &EapolCaptureState,
+    automation_state: &AuditAutomationState,
+    capture_state: &CaptureState,
+    app_handle: EventSink,
 ) -> Result<PwnagotchiStartResult, AetherError> {
     let iface = request.interface.trim().to_string();
     info!(
@@ -1867,10 +1894,32 @@ pub async fn start_pwnagotchi(
     })
 }
 
-/// Stop Pwnagotchi mode and harvest any hashes collected so far.
+/// Start Pwnagotchi mode: continuous passive/active collection of handshakes
+/// and PMKIDs while hopping channels (ported from jayofelony/pwnagotchi v2.9.2).
 #[tauri::command]
-pub async fn stop_pwnagotchi(
+#[allow(clippy::too_many_arguments)]
+pub async fn start_pwnagotchi(
+    request: PwnagotchiRequest,
     state: tauri::State<'_, PwnagotchiState>,
+    eapol_state: tauri::State<'_, EapolCaptureState>,
+    automation_state: tauri::State<'_, AuditAutomationState>,
+    capture_state: tauri::State<'_, CaptureState>,
+    app_handle: tauri::AppHandle,
+) -> Result<PwnagotchiStartResult, AetherError> {
+    start_pwnagotchi_impl(
+        request,
+        state.inner(),
+        eapol_state.inner(),
+        automation_state.inner(),
+        capture_state.inner(),
+        EventSink::from_tauri(app_handle),
+    )
+    .await
+}
+
+/// Core stop handler for Pwnagotchi mode.
+pub async fn stop_pwnagotchi_impl(
+    state: &PwnagotchiState,
 ) -> Result<AuditControlResult, AetherError> {
     info!("[cmd] stop_pwnagotchi");
     let guard = state
@@ -1890,6 +1939,14 @@ pub async fn stop_pwnagotchi(
             message: "Pwnagotchi mode was not running.".into(),
         }),
     }
+}
+
+/// Stop Pwnagotchi mode and harvest any hashes collected so far.
+#[tauri::command]
+pub async fn stop_pwnagotchi(
+    state: tauri::State<'_, PwnagotchiState>,
+) -> Result<AuditControlResult, AetherError> {
+    stop_pwnagotchi_impl(state.inner()).await
 }
 
 // ─────────────────────────────────────────────────
@@ -2015,7 +2072,7 @@ fn format_messages(messages: &[u8]) -> String {
     }
 }
 
-fn emit_status(app: &tauri::AppHandle, status: CaptureOperationStatus) {
+fn emit_status(app: &EventSink, status: CaptureOperationStatus) {
     let _ = app.emit("eapol-status", status);
 }
 
@@ -2163,7 +2220,7 @@ fn select_engine(engine: Option<&str>) -> Result<(AuditEngine, ResolvedEngine), 
 fn run_native_worker(
     req: SessionRequest,
     stop_flag: Arc<AtomicBool>,
-    app_handle: tauri::AppHandle,
+    app_handle: EventSink,
     caption_state: Arc<Mutex<Option<CaptureHandle>>>,
 ) {
     let prev_lock = acquire_channel_lock(&caption_state, req.target_channel);
@@ -2294,7 +2351,7 @@ fn run_native_worker(
 struct PauseResumeGuard {
     paused: Option<PausedCapture>,
     cap_state: Arc<Mutex<Option<CaptureHandle>>>,
-    app: tauri::AppHandle,
+    app: EventSink,
 }
 
 impl Drop for PauseResumeGuard {
@@ -2318,7 +2375,7 @@ impl Drop for PauseResumeGuard {
 fn run_external_worker(
     req: SessionRequest,
     stop_flag: Arc<AtomicBool>,
-    app_handle: tauri::AppHandle,
+    app_handle: EventSink,
     cap_state_arc: Arc<Mutex<Option<CaptureHandle>>>,
 ) {
     let engine = req.resolved_engine;
@@ -2643,7 +2700,7 @@ fn run_external_worker(
 fn run_session_worker(
     req: SessionRequest,
     stop_flag: Arc<AtomicBool>,
-    app_handle: tauri::AppHandle,
+    app_handle: EventSink,
     cap_state_arc: Arc<Mutex<Option<CaptureHandle>>>,
 ) {
     if req.resolved_engine.is_external() {
@@ -2678,7 +2735,7 @@ pub async fn send_deauth(
     };
     let send_count = count.unwrap_or(DEFAULT_DEAUTH_COUNT).clamp(1, 100);
 
-    tauri::async_runtime::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         if let Some(ch) = channel.filter(|&c| c > 0) {
             let _ = packet_sniffer::tune_channel(&interface_name, ch);
         }
@@ -2728,11 +2785,9 @@ pub async fn send_deauth(
     .map_err(|e| AetherError::CaptureError(format!("Background task error: {}", e)))?
 }
 
-/// Start a passive EAPOL (WPA handshake) capture session that runs until a
-/// complete handshake is captured or the user stops it.
-#[tauri::command]
+/// Core EAPOL passive capture launcher callable from both Tauri and web server.
 #[allow(clippy::too_many_arguments)]
-pub async fn start_eapol_capture(
+pub async fn start_eapol_capture_impl(
     interface_name: String,
     output_path: Option<String>,
     bssid: Option<String>,
@@ -2740,9 +2795,9 @@ pub async fn start_eapol_capture(
     engine: Option<String>,
     frequency_mhz: Option<u16>,
     ssid: Option<String>,
-    state: tauri::State<'_, EapolCaptureState>,
-    capture_state: tauri::State<'_, CaptureState>,
-    app_handle: tauri::AppHandle,
+    state: &EapolCaptureState,
+    capture_state: &CaptureState,
+    app_handle: EventSink,
 ) -> Result<HandshakeResult, AetherError> {
     info!(
         "[cmd] start_eapol_capture: interface={}, bssid={:?}, channel={:?}, engine={:?}",
@@ -2822,10 +2877,40 @@ pub async fn start_eapol_capture(
     })
 }
 
-/// Stop the active EAPOL capture session.
+/// Start a passive EAPOL (WPA handshake) capture session that runs until a
+/// complete handshake is captured or the user stops it.
 #[tauri::command]
-pub async fn stop_eapol_capture(
+#[allow(clippy::too_many_arguments)]
+pub async fn start_eapol_capture(
+    interface_name: String,
+    output_path: Option<String>,
+    bssid: Option<String>,
+    channel: Option<u16>,
+    engine: Option<String>,
+    frequency_mhz: Option<u16>,
+    ssid: Option<String>,
     state: tauri::State<'_, EapolCaptureState>,
+    capture_state: tauri::State<'_, CaptureState>,
+    app_handle: tauri::AppHandle,
+) -> Result<HandshakeResult, AetherError> {
+    start_eapol_capture_impl(
+        interface_name,
+        output_path,
+        bssid,
+        channel,
+        engine,
+        frequency_mhz,
+        ssid,
+        state.inner(),
+        capture_state.inner(),
+        EventSink::from_tauri(app_handle),
+    )
+    .await
+}
+
+/// Core stop handler for active EAPOL capture.
+pub async fn stop_eapol_capture_impl(
+    state: &EapolCaptureState,
 ) -> Result<HandshakeResult, AetherError> {
     info!("[cmd] stop_eapol_capture");
 
@@ -2858,17 +2943,17 @@ pub async fn stop_eapol_capture(
     }
 }
 
-/// Execute an automated "one-click" handshake capture sequence.
-///
-/// The selected engine (auto → hcxdumptool if available, else native) keeps
-/// attempting indefinitely until a complete 4-way handshake/PMKID is captured
-/// or the user presses Stop:
-/// - Native: deauth burst → listen → retry loop with message/replay validation.
-/// - hcxdumptool: proven external active capture with built-in deauth + BPF filter.
-/// - bettercap: optional recon + periodic targeted deauth.
+/// Stop the active EAPOL capture session.
 #[tauri::command]
+pub async fn stop_eapol_capture(
+    state: tauri::State<'_, EapolCaptureState>,
+) -> Result<HandshakeResult, AetherError> {
+    stop_eapol_capture_impl(state.inner()).await
+}
+
+/// Core one-click handshake capture launcher callable from both Tauri and web server.
 #[allow(clippy::too_many_arguments)]
-pub async fn one_click_capture(
+pub async fn one_click_capture_impl(
     interface_name: String,
     bssid: String,
     deauth_count: Option<u32>,
@@ -2881,9 +2966,9 @@ pub async fn one_click_capture(
     engine: Option<String>,
     frequency_mhz: Option<u16>,
     ssid: Option<String>,
-    state: tauri::State<'_, EapolCaptureState>,
-    capture_state: tauri::State<'_, CaptureState>,
-    app_handle: tauri::AppHandle,
+    state: &EapolCaptureState,
+    capture_state: &CaptureState,
+    app_handle: EventSink,
 ) -> Result<HandshakeResult, AetherError> {
     info!(
         "[cmd] one_click_capture: interface={}, bssid={}, channel={:?}, engine={:?}",
@@ -2986,10 +3071,50 @@ pub async fn one_click_capture(
     })
 }
 
+/// Execute an automated "one-click" handshake capture sequence.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn one_click_capture(
+    interface_name: String,
+    bssid: String,
+    deauth_count: Option<u32>,
+    channel: Option<u16>,
+    output_path: Option<String>,
+    clients: Option<Vec<String>>,
+    listen_window_secs: Option<u64>,
+    retry_delay_ms: Option<u64>,
+    max_attempts: Option<u32>,
+    engine: Option<String>,
+    frequency_mhz: Option<u16>,
+    ssid: Option<String>,
+    state: tauri::State<'_, EapolCaptureState>,
+    capture_state: tauri::State<'_, CaptureState>,
+    app_handle: tauri::AppHandle,
+) -> Result<HandshakeResult, AetherError> {
+    one_click_capture_impl(
+        interface_name,
+        bssid,
+        deauth_count,
+        channel,
+        output_path,
+        clients,
+        listen_window_secs,
+        retry_delay_ms,
+        max_attempts,
+        engine,
+        frequency_mhz,
+        ssid,
+        state.inner(),
+        capture_state.inner(),
+        EventSink::from_tauri(app_handle),
+    )
+    .await
+}
+
 /// Enumerate saved `.pcap` / `.pcapng` handshake captures on disk.
 #[tauri::command]
 pub async fn list_captured_pcaps() -> Result<Vec<CapturedPcapInfo>, AetherError> {
-    tauri::async_runtime::spawn_blocking(|| {
+    tokio::task::spawn_blocking(|| {
         let mut results: Vec<CapturedPcapInfo> = Vec::new();
         let resolved_dir = resolve_captures_dir();
         let resolved_str = resolved_dir.to_string_lossy().to_string();
@@ -3194,28 +3319,37 @@ pub fn cleanup_orphaned_audit_tools() -> Vec<String> {
     killed
 }
 
+/// Cancel active audit captures/modes held in backend states (best effort).
+pub fn cleanup_states(
+    eapol_state: &EapolCaptureState,
+    automation_state: &AuditAutomationState,
+    pwnagotchi_state: &PwnagotchiState,
+) {
+    if let Ok(mut guard) = eapol_state.0.lock() {
+        if let Some(flag) = guard.take() {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+    if let Ok(mut guard) = automation_state.0.lock() {
+        if let Some(flag) = guard.take() {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+    if let Ok(mut guard) = pwnagotchi_state.0.lock() {
+        if let Some(flag) = guard.take() {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
 /// Cancel active audit captures/modes during app shutdown (best effort).
 pub fn cleanup_on_exit(app_handle: &tauri::AppHandle) {
-    if let Some(state) = app_handle.try_state::<EapolCaptureState>() {
-        if let Ok(mut guard) = state.0.lock() {
-            if let Some(flag) = guard.take() {
-                flag.store(true, Ordering::SeqCst);
-            }
-        }
-    }
-    if let Some(state) = app_handle.try_state::<AuditAutomationState>() {
-        if let Ok(mut guard) = state.0.lock() {
-            if let Some(flag) = guard.take() {
-                flag.store(true, Ordering::SeqCst);
-            }
-        }
-    }
-    if let Some(state) = app_handle.try_state::<PwnagotchiState>() {
-        if let Ok(mut guard) = state.0.lock() {
-            if let Some(flag) = guard.take() {
-                flag.store(true, Ordering::SeqCst);
-            }
-        }
+    if let (Some(eapol), Some(auto), Some(pwn)) = (
+        app_handle.try_state::<EapolCaptureState>(),
+        app_handle.try_state::<AuditAutomationState>(),
+        app_handle.try_state::<PwnagotchiState>(),
+    ) {
+        cleanup_states(eapol.inner(), auto.inner(), pwn.inner());
     }
 }
 

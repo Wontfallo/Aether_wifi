@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../lib/ipc";
 import { Share2 } from "lucide-react";
 import { isTauriRuntime, type BeaconFrame } from "../types/capture";
 import { summarize } from "./channelStats";

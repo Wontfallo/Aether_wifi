@@ -29,6 +29,8 @@ src-tauri/target/
 # Capture files
 captures/
 *.pcap
+*.pcapng
+*.22000
 src-tauri/captures/
 
 # Generated schemas

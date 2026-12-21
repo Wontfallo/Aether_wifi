@@ -13,12 +13,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use log::{info, warn};
-use tauri::{Emitter, Manager};
+use tauri::Manager;
 
 use crate::error::AetherError;
 use crate::network::{
     self, BeaconBatch, BeaconFrame, CaptureHandle, CaptureStatus, CaptureStoppedEvent, SpectrumBin,
 };
+use crate::runtime::EventSink;
 
 /// Maximum chronological samples kept per 250ms batch window (for Hunt time-series).
 const MAX_BATCH_SAMPLES: usize = 128;
@@ -281,23 +282,17 @@ pub(crate) fn pause_capture_for_external(
 pub(crate) fn resume_capture_session(
     paused: PausedCapture,
     state: Arc<Mutex<Option<CaptureHandle>>>,
-    app_handle: tauri::AppHandle,
+    events: EventSink,
 ) -> Result<CaptureStatus, AetherError> {
-    start_capture_session(
-        paused.interface_name,
-        paused.channel_lock,
-        state,
-        app_handle,
-    )
+    start_capture_session(paused.interface_name, paused.channel_lock, state, events)
 }
 
-/// Start capturing raw 802.11 frames & beacons on a monitor-mode interface.
-#[tauri::command]
-pub async fn start_capture(
+/// Core capture startup callable from both Tauri commands and the web server.
+pub async fn start_capture_impl(
     interface_name: String,
     channel_lock: Option<u16>,
-    state: tauri::State<'_, CaptureState>,
-    app_handle: tauri::AppHandle,
+    state: &CaptureState,
+    events: EventSink,
 ) -> Result<CaptureStatus, AetherError> {
     info!(
         "[cmd] start_capture: iface={}, channel_lock={:?}",
@@ -312,13 +307,28 @@ pub async fn start_capture(
         ));
     }
 
-    let handle_clone = app_handle.clone();
-
-    tauri::async_runtime::spawn_blocking(move || {
-        start_capture_session(iface, channel_lock, state_arc, handle_clone)
+    tokio::task::spawn_blocking(move || {
+        start_capture_session(iface, channel_lock, state_arc, events)
     })
     .await
     .map_err(|e| AetherError::CaptureError(format!("Background task error: {}", e)))?
+}
+
+/// Start capturing raw 802.11 frames & beacons on a monitor-mode interface.
+#[tauri::command]
+pub async fn start_capture(
+    interface_name: String,
+    channel_lock: Option<u16>,
+    state: tauri::State<'_, CaptureState>,
+    app_handle: tauri::AppHandle,
+) -> Result<CaptureStatus, AetherError> {
+    start_capture_impl(
+        interface_name,
+        channel_lock,
+        state.inner(),
+        EventSink::from_tauri(app_handle),
+    )
+    .await
 }
 
 /// Synchronous capture startup shared by the Tauri command and external-audit
@@ -327,7 +337,7 @@ pub(crate) fn start_capture_session(
     iface: String,
     channel_lock: Option<u16>,
     state_arc: Arc<Mutex<Option<CaptureHandle>>>,
-    handle_clone: tauri::AppHandle,
+    handle_clone: EventSink,
 ) -> Result<CaptureStatus, AetherError> {
     {
         let mut guard = state_arc
@@ -461,17 +471,16 @@ pub(crate) fn start_capture_session(
     })
 }
 
-/// Stop the active capture session without blocking the UI thread.
-#[tauri::command]
-pub async fn stop_capture(
-    state: tauri::State<'_, CaptureState>,
-    app_handle: tauri::AppHandle,
+/// Core capture stop callable from both Tauri commands and the web server.
+pub async fn stop_capture_impl(
+    state: &CaptureState,
+    events: EventSink,
 ) -> Result<CaptureStatus, AetherError> {
     info!("[cmd] stop_capture");
 
     let state_arc = Arc::clone(&state.0);
 
-    tauri::async_runtime::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let handle_opt = {
             let mut guard = state_arc
                 .lock()
@@ -483,7 +492,7 @@ pub async fn stop_capture(
             Some(mut handle) => {
                 let iface = handle.interface_name().to_string();
                 handle.stop();
-                let _ = app_handle.emit(
+                let _ = events.emit(
                     "capture-stopped",
                     CaptureStoppedEvent {
                         interface_name: iface.clone(),
@@ -512,11 +521,17 @@ pub async fn stop_capture(
     .map_err(|e| AetherError::CaptureError(format!("Background task error: {}", e)))?
 }
 
-/// Check whether a capture is currently active and return interface & channel state.
+/// Stop the active capture session without blocking the UI thread.
 #[tauri::command]
-pub async fn capture_status(
+pub async fn stop_capture(
     state: tauri::State<'_, CaptureState>,
+    app_handle: tauri::AppHandle,
 ) -> Result<CaptureStatus, AetherError> {
+    stop_capture_impl(state.inner(), EventSink::from_tauri(app_handle)).await
+}
+
+/// Core capture status query callable from both Tauri and web server.
+pub async fn capture_status_impl(state: &CaptureState) -> Result<CaptureStatus, AetherError> {
     let guard = state
         .0
         .lock()
@@ -540,13 +555,19 @@ pub async fn capture_status(
     }
 }
 
-/// Lock the active capture (or specified interface) to a specific channel,
-/// or pass `None` / `Some(0)` to resume automatic channel hopping.
+/// Check whether a capture is currently active and return interface & channel state.
 #[tauri::command]
-pub async fn set_channel_lock(
+pub async fn capture_status(
+    state: tauri::State<'_, CaptureState>,
+) -> Result<CaptureStatus, AetherError> {
+    capture_status_impl(state.inner()).await
+}
+
+/// Core channel lock handler callable from both Tauri and web server.
+pub async fn set_channel_lock_impl(
     channel: Option<u16>,
     interface_name: Option<String>,
-    state: tauri::State<'_, CaptureState>,
+    state: &CaptureState,
 ) -> Result<CaptureStatus, AetherError> {
     let normalized = channel.filter(|&c| c > 0);
     info!(
@@ -556,7 +577,7 @@ pub async fn set_channel_lock(
 
     let state_arc = Arc::clone(&state.0);
 
-    tauri::async_runtime::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let active_iface = {
             let guard = state_arc
                 .lock()
@@ -615,13 +636,29 @@ pub async fn set_channel_lock(
     .map_err(|e| AetherError::CaptureError(format!("Background task error: {}", e)))?
 }
 
+/// Lock the active capture (or specified interface) to a specific channel,
+/// or pass `None` / `Some(0)` to resume automatic channel hopping.
+#[tauri::command]
+pub async fn set_channel_lock(
+    channel: Option<u16>,
+    interface_name: Option<String>,
+    state: tauri::State<'_, CaptureState>,
+) -> Result<CaptureStatus, AetherError> {
+    set_channel_lock_impl(channel, interface_name, state.inner()).await
+}
+
+/// Stop any active capture held in `CaptureState`.
+pub fn cleanup_state(state: &CaptureState) {
+    if let Ok(mut guard) = state.0.lock() {
+        if let Some(mut handle) = guard.take() {
+            handle.stop();
+        }
+    }
+}
+
 /// Stop any active capture on app shutdown so child threads terminate cleanly.
 pub fn cleanup_on_exit(app_handle: &tauri::AppHandle) {
     if let Some(state) = app_handle.try_state::<CaptureState>() {
-        if let Ok(mut guard) = state.0.lock() {
-            if let Some(mut handle) = guard.take() {
-                handle.stop();
-            }
-        }
+        cleanup_state(state.inner());
     }
 }

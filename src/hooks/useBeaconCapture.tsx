@@ -15,8 +15,7 @@ import {
     useContext,
     type ReactNode,
 } from "react";
-import { invoke } from "@tauri-apps/api/core";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { invoke, listen, type UnlistenFn } from "../lib/ipc";
 import {
     formatTauriError,
     isTauriRuntime,

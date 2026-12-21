@@ -25,7 +25,7 @@ pub async fn publish_channel_summary(now: u64, channels: Vec<ChannelStat>) -> Re
         return Err("Invalid channel summary".into());
     }
 
-    tauri::async_runtime::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let bytes =
             serde_json::to_vec(&serde_json::json!({"version":1,"time":now,"channels":channels}))
                 .map_err(|e| e.to_string())?;

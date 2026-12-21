@@ -25,6 +25,13 @@ export default defineConfig(async () => ({
     port: 1420,
     strictPort: true,
     host: host || false,
+    proxy: {
+      "/api": {
+        target: `http://127.0.0.1:${process.env.AETHER_PORT || 1421}`,
+        changeOrigin: true,
+        ws: true,
+      },
+    },
     hmr: host
       ? {
         protocol: "ws",

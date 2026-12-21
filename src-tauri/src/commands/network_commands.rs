@@ -13,7 +13,7 @@ use crate::network::{
 #[tauri::command]
 pub async fn list_interfaces() -> Result<Vec<NetworkInterface>, AetherError> {
     log::info!("[cmd] list_interfaces");
-    tauri::async_runtime::spawn_blocking(InterfaceScanner::list_interfaces)
+    tokio::task::spawn_blocking(InterfaceScanner::list_interfaces)
         .await
         .map_err(|e| AetherError::CommandFailed {
             command: "list_interfaces".into(),
@@ -25,7 +25,7 @@ pub async fn list_interfaces() -> Result<Vec<NetworkInterface>, AetherError> {
 #[tauri::command]
 pub async fn list_wireless_interfaces() -> Result<Vec<NetworkInterface>, AetherError> {
     log::info!("[cmd] list_wireless_interfaces");
-    tauri::async_runtime::spawn_blocking(InterfaceScanner::list_wireless)
+    tokio::task::spawn_blocking(InterfaceScanner::list_wireless)
         .await
         .map_err(|e| AetherError::CommandFailed {
             command: "list_wireless_interfaces".into(),
@@ -37,7 +37,7 @@ pub async fn list_wireless_interfaces() -> Result<Vec<NetworkInterface>, AetherE
 #[tauri::command]
 pub async fn get_interface(name: String) -> Result<NetworkInterface, AetherError> {
     log::info!("[cmd] get_interface: {}", name);
-    tauri::async_runtime::spawn_blocking(move || InterfaceScanner::get_interface(&name))
+    tokio::task::spawn_blocking(move || InterfaceScanner::get_interface(&name))
         .await
         .map_err(|e| AetherError::CommandFailed {
             command: "get_interface".into(),
@@ -49,7 +49,7 @@ pub async fn get_interface(name: String) -> Result<NetworkInterface, AetherError
 #[tauri::command]
 pub async fn get_environment_info() -> Result<EnvironmentInfo, AetherError> {
     log::info!("[cmd] get_environment_info");
-    tauri::async_runtime::spawn_blocking(InterfaceScanner::environment_info)
+    tokio::task::spawn_blocking(InterfaceScanner::environment_info)
         .await
         .map_err(|e| AetherError::CommandFailed {
             command: "get_environment_info".into(),
@@ -63,7 +63,7 @@ pub async fn toggle_interface_mode(
     interface_name: String,
 ) -> Result<InterfaceModeResult, AetherError> {
     log::info!("[cmd] toggle_interface_mode: {}", interface_name);
-    tauri::async_runtime::spawn_blocking(move || ModeController::toggle_mode(&interface_name))
+    tokio::task::spawn_blocking(move || ModeController::toggle_mode(&interface_name))
         .await
         .map_err(|e| AetherError::CommandFailed {
             command: "toggle_interface_mode".into(),
@@ -83,7 +83,7 @@ pub async fn set_interface_mode(
         target_mode
     );
 
-    tauri::async_runtime::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let current = InterfaceScanner::get_interface(&interface_name)?;
         let target = InterfaceMode::from_str_lossy(&target_mode);
 

@@ -34,10 +34,12 @@
 //! +---------------------------------------------+
 //! ```
 
-mod commands;
-mod deck_summary;
+pub mod commands;
+pub mod deck_summary;
 pub mod error;
 pub mod network;
+pub mod runtime;
+pub mod web_server;
 
 use commands::{audit_commands, capture_commands, crack_commands, network_commands};
 use tauri::Manager;

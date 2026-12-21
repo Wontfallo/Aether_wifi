@@ -521,8 +521,14 @@ export function formatTauriError(err: unknown): string {
 }
 
 /**
- * Detect whether the frontend is running inside a Tauri WebView.
+ * Detect whether a live Aether backend is available (either Tauri WebView
+ * or the standalone `aether-web` Axum HTTP/WebSocket server).
  */
 export function isTauriRuntime(): boolean {
-    return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+    if (typeof window === "undefined") return false;
+    return (
+        "__TAURI_INTERNALS__" in window ||
+        "__AETHER_WEB__" in window ||
+        (import.meta.env as Record<string, string | undefined>).VITE_AETHER_WEB === "1"
+    );
 }

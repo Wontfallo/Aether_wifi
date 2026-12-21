@@ -14,6 +14,14 @@ edition = "2021"
 name = "aether_app_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[[bin]]
+name = "aether-app"
+path = "src/main.rs"
+
+[[bin]]
+name = "aether-web"
+path = "src/bin/aether_web.rs"
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
@@ -29,4 +37,8 @@ regex = "1"
 pcap = "2"
 byteorder = "1"
 libc = "0.2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "signal", "net"] }
+axum = { version = "0.8", features = ["ws", "json"] }
+rust-embed = "8"
+mime_guess = "2"
 
