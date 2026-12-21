@@ -1,0 +1,4 @@
+# Prevent `cargo tauri dev` from rebuilding/restarting the app when runtime captures or logs are written
+captures/**
+*.pcap
+*.log
